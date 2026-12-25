@@ -1,0 +1,2 @@
+# Zeilenenden überall gleich – der Build (und damit die Prüfsumme fürs integrity-Attribut) hängt sonst vom Rechner ab
+* text=auto eol=lf
