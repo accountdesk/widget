@@ -52,14 +52,6 @@ export interface SuggestResult {
   url: string
 }
 
-/** Geprüfte Captcha-Einstellungen (siehe parseCaptchaConfig). */
-export interface CaptchaConfig {
-  endpoint: string
-  script_url: string
-  wasm_url: string
-  hashwx_url: string
-}
-
 export interface WidgetFile {
   id: string
   name: string
@@ -86,7 +78,7 @@ export interface ApiResponse {
   success: boolean
   ticket_id?: number
   error?: string
-  /** Maschinenlesbarer Grund, z. B. rate_limited_ip, captcha_required. */
+  /** Maschinenlesbarer Grund, z. B. rate_limited_ip. */
   code?: string
   /** Sekunden bis zum nächsten Versuch (429). */
   retry_after?: number
@@ -130,5 +122,4 @@ export interface I18nStrings {
   errorScreenshot: string
   errorConfig: string
   errorTooMany: string
-  errorCaptcha: string
 }

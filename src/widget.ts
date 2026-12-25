@@ -9,7 +9,6 @@ import type {
   SuggestResult,
 } from './types'
 import CSS from './widget.css?inline'
-import { CaptchaSolver } from './captcha'
 import {
   checkApiUrl,
   esc,
@@ -66,8 +65,6 @@ const STRINGS: Record<string, I18nStrings> = {
       'Das Formular ist auf dieser Website nicht richtig eingerichtet. Bitte wenden Sie sich an den Betreiber der Website.',
     errorTooMany:
       'Über dieses Formular sind gerade sehr viele Nachrichten eingegangen. Bitte versuchen Sie es in {minutes} Minuten noch einmal.',
-    errorCaptcha:
-      'Ihre Nachricht konnte nicht überprüft werden. Bitte laden Sie die Seite neu und versuchen Sie es noch einmal.',
   },
   en: {
     buttonText: 'Support',
@@ -109,7 +106,6 @@ const STRINGS: Record<string, I18nStrings> = {
       'This form is not set up correctly on this website. Please contact the website operator.',
     errorTooMany:
       'This form has received a lot of messages just now. Please try again in {minutes} minutes.',
-    errorCaptcha: 'Your message could not be verified. Please reload the page and try again.',
   },
 }
 
@@ -429,7 +425,6 @@ export class AccountdeskWidget extends HTMLElement {
   private submitKey: { body: string; key: string } | null = null
   // Zuletzt bemängelte api-url — die Konsolen-Warnung erscheint je Wert nur einmal.
   private warnedApiUrl: string | null = null
-  private captcha: CaptchaSolver | null = null
 
   static get observedAttributes() {
     return [
@@ -481,7 +476,6 @@ export class AccountdeskWidget extends HTMLElement {
     this.root.appendChild(this.container)
     this.applyProps()
     this.render()
-    if (this.state.view === 'form') this.prepareCaptcha()
   }
 
   disconnectedCallback() {
@@ -491,8 +485,6 @@ export class AccountdeskWidget extends HTMLElement {
   attributeChangedCallback(name: string, oldVal: string | null, newVal: string | null) {
     if (oldVal === newVal || !this.container) return
     this.config = this.readConfig()
-    // Captcha gehört zu Token und api-url: beim nächsten Bedarf neu anfragen.
-    if (name === 'token' || name === 'api-url') this.captcha = null
     this.strings = STRINGS[this.config.language] ?? STRINGS.de
     this.applyProps()
     this.render()
@@ -987,17 +979,6 @@ export class AccountdeskWidget extends HTMLElement {
     this.focusAfterRender = view !== this.state.view
     this.state = { ...this.state, view, errors: {} }
     this.render()
-    if (view === 'form') this.prepareCaptcha()
-  }
-
-  private captchaSolver(): CaptchaSolver {
-    this.captcha ??= new CaptchaSolver(this.config.apiUrl, this.config.token)
-    return this.captcha
-  }
-
-  private prepareCaptcha() {
-    // Unzulässige api-url: nichts senden, auch nicht den Token.
-    if (this.config.apiUrl) this.captchaSolver().prepare()
   }
 
   private errorText(resp: Response, data: ApiResponse): string {
@@ -1008,9 +989,6 @@ export class AccountdeskWidget extends HTMLElement {
       const seconds = data.retry_after ?? retryAfterSeconds(resp)
       const minutes = Math.max(1, Math.ceil(seconds / 60))
       return this.strings.errorTooMany.replace('{minutes}', String(minutes))
-    }
-    if (data.code === 'captcha_required' || data.code === 'captcha_invalid') {
-      return this.strings.errorCaptcha
     }
     return data.error || `HTTP ${resp.status}`
   }
@@ -1297,25 +1275,17 @@ export class AccountdeskWidget extends HTMLElement {
       if (this.submitKey?.body !== body) {
         this.submitKey = { body, key: createIdempotencyKey() }
       }
-      const idempotencyKey = this.submitKey.key
-      const send = async () => {
-        const capToken = await this.captchaSolver().take()
-        const headers: Record<string, string> = {
+      const resp = await fetchWithRetry(url, {
+        method: 'POST',
+        headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${this.config.token}`,
-          'Idempotency-Key': idempotencyKey,
-        }
-        if (capToken) headers['X-Cap-Token'] = capToken
-        const resp = await fetchWithRetry(url, { method: 'POST', headers, body })
-        // Kein JSON (z. B. Fehlerseite eines Proxys): Meldung „HTTP <Status>“ statt Parser-Fehler
-        const data = parseApiResponse(parseJson(await resp.text()))
-        return { resp, data }
-      }
-      let { resp, data } = await send()
-      // Lösung abgelaufen oder schon verbraucht: einmal mit einer frischen wiederholen.
-      if (resp.status === 403 && data.code === 'captcha_invalid') {
-        ;({ resp, data } = await send())
-      }
+          'Idempotency-Key': this.submitKey.key,
+        },
+        body,
+      })
+      // Kein JSON (z. B. Fehlerseite eines Proxys): Meldung „HTTP <Status>“ statt Parser-Fehler
+      const data = parseApiResponse(parseJson(await resp.text()))
       // Endgültige Antwort: Schlüssel verwerfen. Bei 409/429/5xx bleibt er für „Erneut versuchen“.
       if (!isRetryableStatus(resp.status)) {
         this.submitKey = null

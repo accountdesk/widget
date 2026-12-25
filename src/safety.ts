@@ -1,4 +1,4 @@
-import type { ApiResponse, CaptchaConfig, SuggestResult } from './types'
+import type { ApiResponse, SuggestResult } from './types'
 
 // Reine Hilfsfunktionen ohne DOM-Zugriff — einzeln testbar (test/safety.test.ts).
 
@@ -37,51 +37,12 @@ export function checkApiUrl(raw: string, base?: string): string | null {
   return url.href.replace(/\/+$/, '')
 }
 
-/**
- * Adresse einer Datei, die das Widget in die einbindende Seite nachlädt (Captcha-Skript).
- * Das Skript läuft mit allen Rechten dieser Seite — deshalb nur vom selben Ursprung
- * (Schema, Host, Port) wie die geprüfte `api-url`, egal was die API-Antwort nennt.
- */
-export function sameOriginUrl(raw: unknown, apiUrl: string): string | null {
-  if (typeof raw !== 'string' || !raw.trim()) return null
-  try {
-    const api = new URL(apiUrl)
-    const url = new URL(raw.trim(), api)
-    // Schema extra: `blob:https://host/…` nennt denselben Ursprung
-    if (url.origin !== api.origin || url.protocol !== api.protocol) return null
-    if (url.username || url.password) return null
-    return url.href
-  } catch {
-    return null
-  }
-}
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 function text(value: unknown): string {
   return typeof value === 'string' ? value : ''
-}
-
-/**
- * Antwort von GET /v1/widget/config. `null` = kein Captcha eingerichtet, `'rejected'` =
- * eingerichtet, aber mit Adressen, die nicht verwendet werden dürfen.
- */
-export function parseCaptchaConfig(
-  data: unknown,
-  apiUrl: string,
-): CaptchaConfig | null | 'rejected' {
-  const captcha = isRecord(data) && isRecord(data.captcha) ? data.captcha : {}
-  const endpoint = text(captcha.endpoint).trim()
-  if (!endpoint) return null
-  // Der Captcha-Dienst selbst darf auf einem anderen Host liegen: von dort kommen nur Daten.
-  if (!checkApiUrl(endpoint)) return 'rejected'
-  const script = sameOriginUrl(captcha.script_url, apiUrl)
-  const wasm = sameOriginUrl(captcha.wasm_url, apiUrl)
-  const hashwx = sameOriginUrl(captcha.hashwx_url, apiUrl)
-  if (!script || !wasm || !hashwx) return 'rejected'
-  return { endpoint, script_url: script, wasm_url: wasm, hashwx_url: hashwx }
 }
 
 /** Ganzzahl aus einem Attribut: unbrauchbar oder unter `min` → Standard, über `max` → `max`. */

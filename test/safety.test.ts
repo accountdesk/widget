@@ -6,11 +6,9 @@ import {
   intAttr,
   oneOf,
   parseApiResponse,
-  parseCaptchaConfig,
   parseFileTypes,
   parseJson,
   parseSuggestResults,
-  sameOriginUrl,
 } from '../src/safety.ts'
 
 test('api-url: https wird angenommen und normalisiert', () => {
@@ -57,50 +55,6 @@ test('api-url: relative Angabe folgt dem Schema der Seite', () => {
 
 test('esc maskiert &, <, > und "', () => {
   assert.equal(esc(`a&b<c>"d"`), 'a&amp;b&lt;c&gt;&quot;d&quot;')
-})
-
-const API = 'https://my.accountdesk.de/api'
-const CAPTCHA = {
-  endpoint: 'https://cap.accountdesk.de/abc/',
-  required: true,
-  script_url: 'https://my.accountdesk.de/libs/cap/cap.min.js',
-  wasm_url: 'https://my.accountdesk.de/libs/cap/cap_wasm_bg.wasm',
-  hashwx_url: 'https://my.accountdesk.de/libs/cap/hashwx.wasm',
-}
-
-test('Captcha-Dateien: nur vom Ursprung der api-url', () => {
-  assert.equal(sameOriginUrl(CAPTCHA.script_url, API), CAPTCHA.script_url)
-  assert.equal(sameOriginUrl('/libs/cap/cap.min.js', API), CAPTCHA.script_url)
-  for (const bad of [
-    'https://angreifer.example/x.js',
-    '//angreifer.example/x.js',
-    'http://my.accountdesk.de/libs/cap/cap.min.js',
-    'https://my.accountdesk.de:8443/x.js',
-    'https://my.accountdesk.de.angreifer.example/x.js',
-    'https://my.accountdesk.de@angreifer.example/x.js',
-    'https://user:pass@my.accountdesk.de/x.js',
-    'data:text/javascript,alert(1)',
-    'blob:https://my.accountdesk.de/1',
-    'javascript:alert(1)',
-    '',
-    null,
-    { toString: () => CAPTCHA.script_url },
-  ]) {
-    const result = sameOriginUrl(bad, API)
-    assert.equal(result, null, String(bad))
-  }
-})
-
-test('Captcha-Einstellungen: übernommen, nicht eingerichtet, abgelehnt', () => {
-  const { required: _required, ...expected } = CAPTCHA
-  assert.deepEqual(parseCaptchaConfig({ captcha: CAPTCHA }, API), expected)
-  for (const none of [null, 'x', {}, { captcha: null }, { captcha: { endpoint: '' } }]) {
-    assert.equal(parseCaptchaConfig(none, API), null)
-  }
-  for (const field of ['script_url', 'wasm_url', 'hashwx_url', 'endpoint']) {
-    const captcha = { ...CAPTCHA, [field]: 'http://angreifer.example/x' }
-    assert.equal(parseCaptchaConfig({ captcha }, API), 'rejected', field)
-  }
 })
 
 test('Zahlen aus Attributen: unbrauchbar → Standard, zu groß → Obergrenze', () => {

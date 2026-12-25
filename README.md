@@ -188,11 +188,6 @@ noch 18 Monate Korrekturen. Details: [SECURITY.md](SECURITY.md).
   `default-src 'self'; script-src 'self'; style-src 'self'; connect-src https://my.accountdesk.de`.
   Nur Browser ohne `adoptedStyleSheets` (Safari vor 16.4, Firefox vor 101, Chrome vor 73) bekommen die Styles
   weiterhin als `<style>`-Element – dort bleibt das Widget bei strenger CSP ungestylt, funktioniert aber.
-- **Captcha**: Ist für euer Formular die Prüfung gegen Missbrauch aktiv, lädt das Widget beim Öffnen des Formulars
-  ein Skript (`/libs/cap/…`) nach. Es nimmt dafür nur den Host der `api-url` an, egal was die Antwort des
-  Servers nennt. Bei einer strengen CSP zusätzlich erlauben: `script-src https://my.accountdesk.de 'wasm-unsafe-eval'`,
-  `worker-src blob:` und `connect-src https://my.accountdesk.de https://cap.accountdesk.de`. Ohne diese Angaben
-  sendet das Widget ohne Lösung; verlangt euer Formular sie, lehnt der Server die Nachricht ab.
 - **API-Adresse**: `api-url` nimmt nur `https://` an (Ausnahme für Entwicklung: `http://localhost`,
   `http://127.0.0.1`). Eine andere Adresse verwendet das Widget nicht – es sendet dann weder Token noch
   Formularinhalte, zeigt Besucher:innen einen Hinweis und schreibt eine Warnung in die Browser-Konsole.
