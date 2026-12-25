@@ -49,12 +49,15 @@ export interface SuggestResult {
   repo_name: string
   path: string
   snippet: string
-  score: number
   url: string
 }
 
-export interface SuggestResponse {
-  suggest_aa: SuggestResult[]
+/** Geprüfte Captcha-Einstellungen (siehe parseCaptchaConfig). */
+export interface CaptchaConfig {
+  endpoint: string
+  script_url: string
+  wasm_url: string
+  hashwx_url: string
 }
 
 export interface WidgetFile {

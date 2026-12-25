@@ -3,13 +3,8 @@
 // die Lösung als Header `X-Cap-Token` mit. Scheitert etwas davon, wird ohne Lösung
 // gesendet — ob das Formular sie verlangt, entscheidet der Server.
 
-interface CaptchaConfig {
-  endpoint: string
-  required?: boolean
-  script_url: string
-  wasm_url: string
-  hashwx_url: string
-}
+import type { CaptchaConfig } from './types'
+import { parseCaptchaConfig } from './safety'
 
 interface CapSolver {
   solve(): Promise<{ token?: string } | undefined>
@@ -103,9 +98,15 @@ export class CaptchaSolver {
       headers: { Authorization: `Bearer ${this.widgetToken}` },
     })
       .then(async (resp) => {
-        if (!resp.ok) return null
-        const data = (await resp.json()) as { captcha?: CaptchaConfig }
-        return data.captcha?.endpoint ? data.captcha : null
+        // Nicht merken (z. B. 429): der nächste Versuch fragt erneut.
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
+        const config = parseCaptchaConfig(await resp.json(), this.apiUrl)
+        if (config !== 'rejected') return config
+        console.warn(
+          '[accountdesk-widget] Captcha übersprungen: Skript und Dateien müssen vom selben Host ' +
+            'kommen wie api-url.',
+        )
+        return null
       })
       .catch(() => {
         this.config = null

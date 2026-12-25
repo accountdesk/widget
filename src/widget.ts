@@ -7,11 +7,19 @@ import type {
   WidgetView,
   ApiResponse,
   SuggestResult,
-  SuggestResponse,
 } from './types'
 import CSS from './widget.css?inline'
 import { CaptchaSolver } from './captcha'
-import { acceptAttr, checkApiUrl, esc } from './safety'
+import {
+  checkApiUrl,
+  esc,
+  intAttr,
+  oneOf,
+  parseApiResponse,
+  parseFileTypes,
+  parseJson,
+  parseSuggestResults,
+} from './safety'
 
 // ============================================
 // I18N STRINGS (embedded)
@@ -249,6 +257,12 @@ function parseCustomFields(raw: string): Record<string, string> {
   }
 }
 
+// Grenzen des Servers (POST /v1/widget/ticket): 10 MB je Datei, 25 MB zusammen, 5 Dateien.
+// max-files/max-file-size dürfen darüber liegen (eigene Server), aber nicht beliebig weit.
+const MAX_FILES_LIMIT = 20
+const MAX_FILE_SIZE_LIMIT_MB = 25
+const MAX_TOTAL_SIZE_MB = 25
+
 let fileCounter = 0
 let screenshotCounter = 0
 
@@ -477,6 +491,8 @@ export class AccountdeskWidget extends HTMLElement {
   attributeChangedCallback(name: string, oldVal: string | null, newVal: string | null) {
     if (oldVal === newVal || !this.container) return
     this.config = this.readConfig()
+    // Captcha gehört zu Token und api-url: beim nächsten Bedarf neu anfragen.
+    if (name === 'token' || name === 'api-url') this.captcha = null
     this.strings = STRINGS[this.config.language] ?? STRINGS.de
     this.applyProps()
     this.render()
@@ -508,8 +524,8 @@ export class AccountdeskWidget extends HTMLElement {
       language: resolveLanguage(a('language', '')),
       primaryColor: primary,
       primaryColorHover: a('primary-color-hover', primary),
-      position: a('position', 'bottom-right') as 'bottom-right' | 'bottom-left',
-      mode: a('mode', 'floating') as 'floating' | 'inline' | 'modal',
+      position: oneOf(this.getAttribute('position'), ['bottom-right', 'bottom-left']),
+      mode: oneOf(this.getAttribute('mode'), ['floating', 'inline', 'modal']),
       buttonText: a('button-text', ''),
       title: a('title', ''),
       showSubject: a('show-subject', 'true') !== 'false',
@@ -517,13 +533,11 @@ export class AccountdeskWidget extends HTMLElement {
       showHeader: a('show-header', 'true') !== 'false',
       showEmail: a('show-email', 'true') !== 'false',
       showName: a('show-name', 'true') !== 'false',
-      maxFileSize: parseInt(a('max-file-size', '10'), 10),
-      maxFiles: parseInt(a('max-files', '5'), 10),
-      allowedFileTypes: a('allowed-file-types', '.pdf,.jpg,.jpeg,.png,.gif,.doc,.docx,.txt,.zip')
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean),
-      zIndex: parseInt(a('z-index', '9999'), 10),
+      maxFileSize: intAttr(this.getAttribute('max-file-size'), 10, 1, MAX_FILE_SIZE_LIMIT_MB),
+      maxFiles: intAttr(this.getAttribute('max-files'), 5, 1, MAX_FILES_LIMIT),
+      allowedFileTypes: parseFileTypes(this.getAttribute('allowed-file-types')),
+      // Obergrenze: größter z-index, den Browser kennen (32 Bit)
+      zIndex: intAttr(this.getAttribute('z-index'), 9999, -2147483648, 2147483647),
       offsetX: a('offset-x', '20px'),
       offsetY: a('offset-y', '20px'),
       suggestArticles: a('suggest-articles', 'false') === 'true',
@@ -800,8 +814,7 @@ export class AccountdeskWidget extends HTMLElement {
         <div class="acd-dropzone" id="acd-dropzone" role="button" tabindex="0">
           <div class="acd-dropzone-text">${s.dragDrop} ${s.dragDropOr}
             <span class="acd-browse-link">${s.browse}</span></div>
-          <input class="acd-file-input" id="acd-file-input" type="file" multiple
-            accept="${acceptAttr(cfg.allowedFileTypes)}">
+          <input class="acd-file-input" id="acd-file-input" type="file" multiple>
         </div>`
         : ''
       const screenshotBtn = showScreenshot
@@ -815,6 +828,7 @@ export class AccountdeskWidget extends HTMLElement {
         ${dropzone}
         ${screenshotBtn}
         ${err('screenshot')}
+        ${err('attachments')}
         ${st.files.length ? `<div class="acd-file-list">${fileList}</div>` : ''}
       </div>`
     }
@@ -895,6 +909,7 @@ export class AccountdeskWidget extends HTMLElement {
     const dropzone = w.querySelector<HTMLElement>('#acd-dropzone')
     const fileInput = w.querySelector<HTMLInputElement>('#acd-file-input')
     if (dropzone && fileInput) {
+      fileInput.accept = this.config.allowedFileTypes.join(',')
       dropzone.addEventListener('click', () => fileInput.click())
       dropzone.addEventListener('keydown', (e: KeyboardEvent) => {
         if (e.key === 'Enter' || e.key === ' ') {
@@ -931,6 +946,7 @@ export class AccountdeskWidget extends HTMLElement {
     w.querySelectorAll<HTMLButtonElement>('[data-remove]').forEach((btn) => {
       btn.addEventListener('click', () => {
         this.state.files = this.state.files.filter((f) => f.id !== btn.dataset.remove)
+        this.setAttachmentsError('')
         this.render()
       })
     })
@@ -1057,10 +1073,7 @@ export class AccountdeskWidget extends HTMLElement {
         body: JSON.stringify({ query, lang: this.config.language }),
       })
       if (res.ok) {
-        const data = (await res.json()) as SuggestResponse
-        if (Array.isArray(data?.suggest_aa)) {
-          results = data.suggest_aa
-        }
+        results = parseSuggestResults(await res.json())
       }
     } catch {
       // Service down — silently keep empty
@@ -1116,8 +1129,16 @@ export class AccountdeskWidget extends HTMLElement {
     }
   }
 
+  private setAttachmentsError(message: string) {
+    const errors = { ...this.state.errors }
+    if (message) errors.attachments = message
+    else delete errors.attachments
+    this.state.errors = errors
+  }
+
   private async handleFiles(files: File[], opts?: { imagesOnly?: boolean }) {
     const cfg = this.config
+    let tooLarge = false
     for (const file of files) {
       if (this.state.files.length >= cfg.maxFiles) break
       if (file.size > cfg.maxFileSize * 1024 * 1024) continue
@@ -1129,12 +1150,18 @@ export class AccountdeskWidget extends HTMLElement {
         const ext = '.' + (file.name.split('.').pop()?.toLowerCase() ?? '')
         if (!cfg.allowedFileTypes.includes(ext)) continue
       }
+      const total = this.state.files.reduce((sum, f) => sum + f.size, file.size)
+      if (total > MAX_TOTAL_SIZE_MB * 1024 * 1024) {
+        tooLarge = true
+        continue
+      }
       try {
         this.state.files = [...this.state.files, await readFile(file)]
       } catch {
         /* skip */
       }
     }
+    this.setAttachmentsError(tooLarge ? this.strings.errorTotalSize : '')
     this.render()
   }
 
@@ -1198,7 +1225,7 @@ export class AccountdeskWidget extends HTMLElement {
 
       const before = this.state.files.length
       await this.handleFiles([file], { imagesOnly: true })
-      if (this.state.files.length === before) {
+      if (this.state.files.length === before && !this.state.errors.attachments) {
         // Von maxFiles/maxFileSize verworfen — sichtbares Feedback statt Stille.
         const msg =
           before >= this.config.maxFiles ? this.strings.errorMaxFiles : this.strings.errorFileSize
@@ -1280,7 +1307,8 @@ export class AccountdeskWidget extends HTMLElement {
         }
         if (capToken) headers['X-Cap-Token'] = capToken
         const resp = await fetchWithRetry(url, { method: 'POST', headers, body })
-        const data: ApiResponse = await resp.json()
+        // Kein JSON (z. B. Fehlerseite eines Proxys): Meldung „HTTP <Status>“ statt Parser-Fehler
+        const data = parseApiResponse(parseJson(await resp.text()))
         return { resp, data }
       }
       let { resp, data } = await send()
