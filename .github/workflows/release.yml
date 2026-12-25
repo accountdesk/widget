@@ -48,6 +48,9 @@ jobs:
         run: npm test
       - id: build
         run: npm run build
+      # Die README (auch auf npm) nennt den Einbau-Code mit Prüfsumme – sie muss zu genau diesem Build passen.
+      - name: Prüfsumme in der README
+        run: node scripts/sri.mjs --check
 
       # npm audit: Zusammenfassung für den Prüfbericht, danach dasselbe Gate wie in checks.yml (rot ab high).
       - name: npm audit (für den Prüfbericht)

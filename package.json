@@ -43,6 +43,7 @@
     "format:check": "oxfmt --check src test scripts vite.config.ts",
     "test": "node --test test/*.test.ts",
     "preview": "vite preview",
+    "version": "npm run build && node scripts/sri.mjs --write && git add README.md",
     "prepublishOnly": "npm run check:adblock && npm run build"
   },
   "devDependencies": {

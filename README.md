@@ -32,11 +32,25 @@ Einbau-Code übernehmen, dann:
 Das Widget ist als [`@accountdesk/widget`](https://www.npmjs.com/package/@accountdesk/widget)
 auf npm veröffentlicht.
 
-**Als Script von einem npm-CDN** (versioniert, ohne eigenen Build):
+Am sichersten ist es, die Datei [selbst zu hosten](#selbst-hosten--ausdrücklich-erlaubt-und-empfohlen). Wer
+stattdessen ein CDN nutzt, bindet das Widget mit **fester Version und Prüfsumme** ein:
 
+**Als Script von einem npm-CDN** (ohne eigenen Build):
+
+<!-- sri:start -->
 ```html
-<script src="https://cdn.jsdelivr.net/npm/@accountdesk/widget@1/dist/accountdesk-widget.js" defer></script>
+<script
+  src="https://cdn.jsdelivr.net/npm/@accountdesk/widget@1.1.0/dist/accountdesk-widget.js"
+  integrity="sha384-J3W4AA2WRl+uAN779R0IZFVB6pLyWRc5TYvBBIvIx4athGutimpgBft4wnOPFsr4"
+  crossorigin="anonymous"
+  defer
+></script>
 ```
+<!-- sri:ende -->
+
+Der Browser führt die Datei nur aus, wenn sie genau dieser Prüfsumme entspricht. Bitte keine beweglichen
+Angaben wie `@1` oder `@latest` verwenden: Damit käme jede neue Veröffentlichung ungeprüft auf eure Seite. Für
+ein Update Version **und** `integrity` gemeinsam aus dieser README übernehmen.
 
 **In eigener Build-Pipeline** (registriert das Custom Element als Side-Effect):
 
@@ -107,7 +121,7 @@ Fehler nutzt denselben Schlüssel, solange der Inhalt gleich bleibt.
 | `prefill-email` / `prefill-name` | — | Felder vorbefüllen |
 | `external-customer-nr` | — | Ticket einer externen Kundennummer zuordnen |
 | `custom-fields` | — | JSON-Objekt mit Custom-Field-Werten |
-| `max-files` / `max-file-size` | `5` / `10` (MB) | Anhang-Limits |
+| `max-files` / `max-file-size` | `5` / `10` (MB) | Anhang-Limits (höchstens `20` / `25`; unbrauchbare Werte → Standard). Alle Anhänge zusammen höchstens 25 MB. accountdesk selbst nimmt höchstens 5 Dateien zu je 10 MB an |
 | `allowed-file-types` | `.pdf,.jpg,.jpeg,.png,.gif,.doc,.docx,.txt,.zip` | Erlaubte Datei-Endungen |
 | `z-index` | `9999` | Stapelreihenfolge |
 
@@ -132,11 +146,11 @@ npm test         # Unit-Tests (node --test, ab Node 22.18 ohne Zusatzoptionen)
 Veröffentlicht wird nur aus GitHub Actions (`.github/workflows/release.yml`), mit npm-Provenance:
 
 ```bash
-npm version patch|minor|major   # bumpt package.json, Commit + Tag vX.Y.Z
+npm version patch|minor|major   # bumpt package.json, trägt Version + Prüfsumme in die README ein, Commit + Tag vX.Y.Z
 git push --follow-tags          # der Tag startet den Release-Workflow
 ```
 
-Der Workflow prüft, dass Tag und `package.json` übereinstimmen, baut (`lint`, `format:check`, `build`) und ruft
+Der Workflow prüft, dass Tag und `package.json` übereinstimmen und die README die Prüfsumme genau dieses Builds nennt, baut (`lint`, `format:check`, `build`) und ruft
 `npm publish --provenance --access public` auf. Danach legt er das GitHub-Release mit SBOM und Prüfbericht an. **Nicht mehr lokal `npm publish` ausführen.**
 
 **Einmalig auf npmjs.com einrichten (Trusted Publishing, kein Token):**
@@ -164,8 +178,9 @@ noch 18 Monate Korrekturen. Details: [SECURITY.md](SECURITY.md).
 - **Nur den Widget-Token verwenden**, nie einen API-Token der Entwickler-API. Der Widget-Token steht sichtbar
   im Quelltext eurer Seite; er darf nur Tickets anlegen und Artikel vorschlagen, und accountdesk nimmt ihn nur
   von den Domains an, die ihr beim Kontaktformular eingetragen habt. Tragt dort nur eure eigenen Domains ein.
-- **Version festlegen.** Beim Laden über ein npm-CDN eine genaue Version angeben (`@1.2.1` statt `@1`) und ein
-  `integrity`-Attribut (Subresource Integrity) setzen – oder die Datei selbst hosten (siehe oben).
+- **Version festlegen.** Beim Laden über ein npm-CDN immer die genaue Version und das `integrity`-Attribut
+  angeben (Einbau-Code unter [Installation über npm / CDN](#installation-über-npm--cdn)) – oder die Datei selbst
+  hosten. Bei `my.accountdesk.de/widget/…` geht das nicht: Diese Datei aktualisieren wir laufend.
 - **Content-Security-Policy** eurer Seite: `script-src` muss den Ort der Script-Datei erlauben, `connect-src`
   die API (`https://my.accountdesk.de`). `'unsafe-inline'` ist **nicht** nötig: Ab der nächsten Version nach 1.2.1 hängt das
   Widget seine Styles als Constructable Stylesheet (`adoptedStyleSheets`) an seinen Shadow DOM, und das Markup
@@ -173,6 +188,11 @@ noch 18 Monate Korrekturen. Details: [SECURITY.md](SECURITY.md).
   `default-src 'self'; script-src 'self'; style-src 'self'; connect-src https://my.accountdesk.de`.
   Nur Browser ohne `adoptedStyleSheets` (Safari vor 16.4, Firefox vor 101, Chrome vor 73) bekommen die Styles
   weiterhin als `<style>`-Element – dort bleibt das Widget bei strenger CSP ungestylt, funktioniert aber.
+- **Captcha**: Ist für euer Formular die Prüfung gegen Missbrauch aktiv, lädt das Widget beim Öffnen des Formulars
+  ein Skript (`/libs/cap/…`) nach. Es nimmt dafür nur den Host der `api-url` an, egal was die Antwort des
+  Servers nennt. Bei einer strengen CSP zusätzlich erlauben: `script-src https://my.accountdesk.de 'wasm-unsafe-eval'`,
+  `worker-src blob:` und `connect-src https://my.accountdesk.de https://cap.accountdesk.de`. Ohne diese Angaben
+  sendet das Widget ohne Lösung; verlangt euer Formular sie, lehnt der Server die Nachricht ab.
 - **API-Adresse**: `api-url` nimmt nur `https://` an (Ausnahme für Entwicklung: `http://localhost`,
   `http://127.0.0.1`). Eine andere Adresse verwendet das Widget nicht – es sendet dann weder Token noch
   Formularinhalte, zeigt Besucher:innen einen Hinweis und schreibt eine Warnung in die Browser-Konsole.
