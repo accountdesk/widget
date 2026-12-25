@@ -10,6 +10,7 @@ import type {
   SuggestResponse,
 } from './types'
 import CSS from './widget.css?inline'
+import { CaptchaSolver } from './captcha'
 import { acceptAttr, checkApiUrl, esc } from './safety'
 
 // ============================================
@@ -55,6 +56,10 @@ const STRINGS: Record<string, I18nStrings> = {
     errorScreenshot: 'Bildschirmfoto konnte nicht erstellt werden',
     errorConfig:
       'Das Formular ist auf dieser Website nicht richtig eingerichtet. Bitte wenden Sie sich an den Betreiber der Website.',
+    errorTooMany:
+      'Über dieses Formular sind gerade sehr viele Nachrichten eingegangen. Bitte versuchen Sie es in {minutes} Minuten noch einmal.',
+    errorCaptcha:
+      'Ihre Nachricht konnte nicht überprüft werden. Bitte laden Sie die Seite neu und versuchen Sie es noch einmal.',
   },
   en: {
     buttonText: 'Support',
@@ -94,6 +99,9 @@ const STRINGS: Record<string, I18nStrings> = {
     errorScreenshot: 'The screenshot could not be captured',
     errorConfig:
       'This form is not set up correctly on this website. Please contact the website operator.',
+    errorTooMany:
+      'This form has received a lot of messages just now. Please try again in {minutes} minutes.',
+    errorCaptcha: 'Your message could not be verified. Please reload the page and try again.',
   },
 }
 
@@ -344,6 +352,15 @@ function isRetryableStatus(status: number): boolean {
  */
 const SUBMIT_RETRY_DELAYS_MS = [2500, 5000]
 
+/** Nennt der Server bei 429 eine längere Wartezeit, lohnt keine automatische Wiederholung. */
+const MAX_RETRY_AFTER_S = 10
+
+/** Header `Retry-After` in Sekunden, 0 ohne (brauchbare) Angabe. */
+function retryAfterSeconds(resp: Response): number {
+  const seconds = parseInt(resp.headers.get('Retry-After') ?? '', 10)
+  return Number.isFinite(seconds) && seconds > 0 ? seconds : 0
+}
+
 /** fetch mit Wiederholung bei Netzfehler und 409/429/502–504 — nur mit Idempotency-Key verwenden. */
 async function fetchWithRetry(url: string, init: RequestInit): Promise<Response> {
   for (let attempt = 0; ; attempt++) {
@@ -351,6 +368,7 @@ async function fetchWithRetry(url: string, init: RequestInit): Promise<Response>
     try {
       const resp = await fetch(url, init)
       if (!canRetry || !isRetryableStatus(resp.status)) return resp
+      if (resp.status === 429 && retryAfterSeconds(resp) > MAX_RETRY_AFTER_S) return resp
     } catch (err) {
       if (!canRetry) throw err
     }
@@ -397,6 +415,7 @@ export class AccountdeskWidget extends HTMLElement {
   private submitKey: { body: string; key: string } | null = null
   // Zuletzt bemängelte api-url — die Konsolen-Warnung erscheint je Wert nur einmal.
   private warnedApiUrl: string | null = null
+  private captcha: CaptchaSolver | null = null
 
   static get observedAttributes() {
     return [
@@ -448,6 +467,7 @@ export class AccountdeskWidget extends HTMLElement {
     this.root.appendChild(this.container)
     this.applyProps()
     this.render()
+    if (this.state.view === 'form') this.prepareCaptcha()
   }
 
   disconnectedCallback() {
@@ -951,6 +971,32 @@ export class AccountdeskWidget extends HTMLElement {
     this.focusAfterRender = view !== this.state.view
     this.state = { ...this.state, view, errors: {} }
     this.render()
+    if (view === 'form') this.prepareCaptcha()
+  }
+
+  private captchaSolver(): CaptchaSolver {
+    this.captcha ??= new CaptchaSolver(this.config.apiUrl, this.config.token)
+    return this.captcha
+  }
+
+  private prepareCaptcha() {
+    // Unzulässige api-url: nichts senden, auch nicht den Token.
+    if (this.config.apiUrl) this.captchaSolver().prepare()
+  }
+
+  private errorText(resp: Response, data: ApiResponse): string {
+    if (
+      resp.status === 429 &&
+      (data.code === 'rate_limited_ip' || data.code === 'rate_limited_form')
+    ) {
+      const seconds = data.retry_after ?? retryAfterSeconds(resp)
+      const minutes = Math.max(1, Math.ceil(seconds / 60))
+      return this.strings.errorTooMany.replace('{minutes}', String(minutes))
+    }
+    if (data.code === 'captcha_required' || data.code === 'captcha_invalid') {
+      return this.strings.errorCaptcha
+    }
+    return data.error || `HTTP ${resp.status}`
   }
 
   private resetAndClose() {
@@ -1224,20 +1270,28 @@ export class AccountdeskWidget extends HTMLElement {
       if (this.submitKey?.body !== body) {
         this.submitKey = { body, key: createIdempotencyKey() }
       }
-      const resp = await fetchWithRetry(url, {
-        method: 'POST',
-        headers: {
+      const idempotencyKey = this.submitKey.key
+      const send = async () => {
+        const capToken = await this.captchaSolver().take()
+        const headers: Record<string, string> = {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${this.config.token}`,
-          'Idempotency-Key': this.submitKey.key,
-        },
-        body,
-      })
+          'Idempotency-Key': idempotencyKey,
+        }
+        if (capToken) headers['X-Cap-Token'] = capToken
+        const resp = await fetchWithRetry(url, { method: 'POST', headers, body })
+        const data: ApiResponse = await resp.json()
+        return { resp, data }
+      }
+      let { resp, data } = await send()
+      // Lösung abgelaufen oder schon verbraucht: einmal mit einer frischen wiederholen.
+      if (resp.status === 403 && data.code === 'captcha_invalid') {
+        ;({ resp, data } = await send())
+      }
       // Endgültige Antwort: Schlüssel verwerfen. Bei 409/429/5xx bleibt er für „Erneut versuchen“.
       if (!isRetryableStatus(resp.status)) {
         this.submitKey = null
       }
-      const data: ApiResponse = await resp.json()
 
       if (resp.ok && data.success) {
         this.state = { ...this.state, view: 'success', ticketId: data.ticket_id ?? null }
@@ -1245,7 +1299,7 @@ export class AccountdeskWidget extends HTMLElement {
         this.state = {
           ...this.state,
           view: 'error',
-          errorMessage: data.error || `HTTP ${resp.status}`,
+          errorMessage: this.errorText(resp, data),
         }
       }
     } catch (err) {

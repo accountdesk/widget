@@ -83,6 +83,10 @@ export interface ApiResponse {
   success: boolean
   ticket_id?: number
   error?: string
+  /** Maschinenlesbarer Grund, z. B. rate_limited_ip, captcha_required. */
+  code?: string
+  /** Sekunden bis zum nächsten Versuch (429). */
+  retry_after?: number
 }
 
 export interface I18nStrings {
@@ -122,4 +126,6 @@ export interface I18nStrings {
   screenshotFileName: string
   errorScreenshot: string
   errorConfig: string
+  errorTooMany: string
+  errorCaptcha: string
 }
