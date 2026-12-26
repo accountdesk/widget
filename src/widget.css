@@ -493,10 +493,12 @@
   box-shadow: none;
   border: none;
   border-radius: 0;
+  overflow: visible;
 }
 .acd-mode-inline .acd-form {
   max-height: none;
   padding: 0;
+  overflow: visible;
 }
 .acd-mode-inline .acd-form-footer {
   padding: 16px 0 0;

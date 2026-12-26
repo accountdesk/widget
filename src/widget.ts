@@ -7,9 +7,18 @@ import type {
   WidgetView,
   ApiResponse,
   SuggestResult,
-  SuggestResponse,
 } from './types'
 import CSS from './widget.css?inline'
+import {
+  checkApiUrl,
+  esc,
+  intAttr,
+  oneOf,
+  parseApiResponse,
+  parseFileTypes,
+  parseJson,
+  parseSuggestResults,
+} from './safety'
 
 // ============================================
 // I18N STRINGS (embedded)
@@ -52,6 +61,10 @@ const STRINGS: Record<string, I18nStrings> = {
     screenshotCapture: 'Bildschirmfoto aufnehmen',
     screenshotFileName: 'bildschirmfoto',
     errorScreenshot: 'Bildschirmfoto konnte nicht erstellt werden',
+    errorConfig:
+      'Das Formular ist auf dieser Website nicht richtig eingerichtet. Bitte wenden Sie sich an den Betreiber der Website.',
+    errorTooMany:
+      'Über dieses Formular sind gerade sehr viele Nachrichten eingegangen. Bitte versuchen Sie es in {minutes} Minuten noch einmal.',
   },
   en: {
     buttonText: 'Support',
@@ -89,6 +102,10 @@ const STRINGS: Record<string, I18nStrings> = {
     screenshotCapture: 'Take a screenshot',
     screenshotFileName: 'screenshot',
     errorScreenshot: 'The screenshot could not be captured',
+    errorConfig:
+      'This form is not set up correctly on this website. Please contact the website operator.',
+    errorTooMany:
+      'This form has received a lot of messages just now. Please try again in {minutes} minutes.',
   },
 }
 
@@ -115,17 +132,41 @@ const ICON_SCREENSHOT = `<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.2
 // STYLES
 // ============================================
 
+// Constructable Stylesheet (adoptedStyleSheets): Styles kommen ohne <style>-Element
+// in den Shadow Root. Damit braucht eine strenge Content-Security-Policy der
+// einbindenden Seite kein `style-src 'unsafe-inline'`. Ein Blatt für alle
+// Widget-Instanzen. Browser ohne adoptedStyleSheets (Safari < 16.4,
+// Firefox < 101, Chrome < 73) bekommen weiter ein <style>-Element — dort braucht
+// eine strenge CSP dann doch 'unsafe-inline'.
+let sharedSheet: CSSStyleSheet | null = null
+
+function supportsAdoptedSheets(root: ShadowRoot): boolean {
+  return (
+    'adoptedStyleSheets' in root &&
+    typeof CSSStyleSheet !== 'undefined' &&
+    'replaceSync' in CSSStyleSheet.prototype
+  )
+}
+
+function applyStyles(root: ShadowRoot): void {
+  if (supportsAdoptedSheets(root)) {
+    if (!sharedSheet) {
+      sharedSheet = new CSSStyleSheet()
+      sharedSheet.replaceSync(CSS)
+    }
+    if (!root.adoptedStyleSheets.includes(sharedSheet)) {
+      root.adoptedStyleSheets = [...root.adoptedStyleSheets, sharedSheet]
+    }
+    return
+  }
+  const style = document.createElement('style')
+  style.textContent = CSS
+  root.appendChild(style)
+}
+
 // ============================================
 // HELPERS
 // ============================================
-
-function esc(str: string): string {
-  return str
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-}
 
 // ---- Kontrast (WCAG AA) --------------------------------------------------
 // Das Widget laeuft mit der Markenfarbe des Kunden. Helle Farben reissen als
@@ -211,6 +252,12 @@ function parseCustomFields(raw: string): Record<string, string> {
     return {}
   }
 }
+
+// Grenzen des Servers (POST /v1/widget/ticket): 10 MB je Datei, 25 MB zusammen, 5 Dateien.
+// max-files/max-file-size dürfen darüber liegen (eigene Server), aber nicht beliebig weit.
+const MAX_FILES_LIMIT = 20
+const MAX_FILE_SIZE_LIMIT_MB = 25
+const MAX_TOTAL_SIZE_MB = 25
 
 let fileCounter = 0
 let screenshotCounter = 0
@@ -315,6 +362,15 @@ function isRetryableStatus(status: number): boolean {
  */
 const SUBMIT_RETRY_DELAYS_MS = [2500, 5000]
 
+/** Nennt der Server bei 429 eine längere Wartezeit, lohnt keine automatische Wiederholung. */
+const MAX_RETRY_AFTER_S = 10
+
+/** Header `Retry-After` in Sekunden, 0 ohne (brauchbare) Angabe. */
+function retryAfterSeconds(resp: Response): number {
+  const seconds = parseInt(resp.headers.get('Retry-After') ?? '', 10)
+  return Number.isFinite(seconds) && seconds > 0 ? seconds : 0
+}
+
 /** fetch mit Wiederholung bei Netzfehler und 409/429/502–504 — nur mit Idempotency-Key verwenden. */
 async function fetchWithRetry(url: string, init: RequestInit): Promise<Response> {
   for (let attempt = 0; ; attempt++) {
@@ -322,6 +378,7 @@ async function fetchWithRetry(url: string, init: RequestInit): Promise<Response>
     try {
       const resp = await fetch(url, init)
       if (!canRetry || !isRetryableStatus(resp.status)) return resp
+      if (resp.status === 429 && retryAfterSeconds(resp) > MAX_RETRY_AFTER_S) return resp
     } catch (err) {
       if (!canRetry) throw err
     }
@@ -366,6 +423,8 @@ export class AccountdeskWidget extends HTMLElement {
   // so entsteht bei schlechtem Netz kein zweites Ticket. Nach Erfolg oder
   // endgültigem Fehler verworfen.
   private submitKey: { body: string; key: string } | null = null
+  // Zuletzt bemängelte api-url — die Konsolen-Warnung erscheint je Wert nur einmal.
+  private warnedApiUrl: string | null = null
 
   static get observedAttributes() {
     return [
@@ -411,9 +470,7 @@ export class AccountdeskWidget extends HTMLElement {
     if (this.config.prefillEmail) this.state.email = this.config.prefillEmail
     if (this.config.prefillName) this.state.name = this.config.prefillName
 
-    const style = document.createElement('style')
-    style.textContent = CSS
-    this.root.appendChild(style)
+    applyStyles(this.root)
 
     this.container = document.createElement('div')
     this.root.appendChild(this.container)
@@ -433,17 +490,34 @@ export class AccountdeskWidget extends HTMLElement {
     this.render()
   }
 
+  /**
+   * `api-url` prüfen (nur https, http nur für localhost/127.0.0.1). Bei einer
+   * unzulässigen Adresse sendet das Widget nichts und warnt einmal je Wert in
+   * der Konsole — so sieht der Betreiber der Seite den Fehler beim Einbau.
+   */
+  private resolveApiUrl(raw: string): string {
+    const checked = checkApiUrl(raw, document.baseURI)
+    if (checked === null && raw !== this.warnedApiUrl) {
+      this.warnedApiUrl = raw
+      console.warn(
+        `[accountdesk-widget] api-url "${raw}" wird nicht verwendet: erlaubt ist nur https:// ` +
+          '(für Entwicklung auch http://localhost und http://127.0.0.1). Das Widget sendet nichts.',
+      )
+    }
+    return checked ?? ''
+  }
+
   private readConfig(): WidgetConfig {
     const a = (name: string, def: string) => this.getAttribute(name) ?? def
     const primary = a('primary-color', '#1976D2')
     return {
       token: a('token', ''),
-      apiUrl: a('api-url', 'https://my.accountdesk.de/api'),
+      apiUrl: this.resolveApiUrl(a('api-url', 'https://my.accountdesk.de/api')),
       language: resolveLanguage(a('language', '')),
       primaryColor: primary,
       primaryColorHover: a('primary-color-hover', primary),
-      position: a('position', 'bottom-right') as 'bottom-right' | 'bottom-left',
-      mode: a('mode', 'floating') as 'floating' | 'inline' | 'modal',
+      position: oneOf(this.getAttribute('position'), ['bottom-right', 'bottom-left']),
+      mode: oneOf(this.getAttribute('mode'), ['floating', 'inline', 'modal']),
       buttonText: a('button-text', ''),
       title: a('title', ''),
       showSubject: a('show-subject', 'true') !== 'false',
@@ -451,13 +525,11 @@ export class AccountdeskWidget extends HTMLElement {
       showHeader: a('show-header', 'true') !== 'false',
       showEmail: a('show-email', 'true') !== 'false',
       showName: a('show-name', 'true') !== 'false',
-      maxFileSize: parseInt(a('max-file-size', '10'), 10),
-      maxFiles: parseInt(a('max-files', '5'), 10),
-      allowedFileTypes: a('allowed-file-types', '.pdf,.jpg,.jpeg,.png,.gif,.doc,.docx,.txt,.zip')
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean),
-      zIndex: parseInt(a('z-index', '9999'), 10),
+      maxFileSize: intAttr(this.getAttribute('max-file-size'), 10, 1, MAX_FILE_SIZE_LIMIT_MB),
+      maxFiles: intAttr(this.getAttribute('max-files'), 5, 1, MAX_FILES_LIMIT),
+      allowedFileTypes: parseFileTypes(this.getAttribute('allowed-file-types')),
+      // Obergrenze: größter z-index, den Browser kennen (32 Bit)
+      zIndex: intAttr(this.getAttribute('z-index'), 9999, -2147483648, 2147483647),
       offsetX: a('offset-x', '20px'),
       offsetY: a('offset-y', '20px'),
       suggestArticles: a('suggest-articles', 'false') === 'true',
@@ -734,8 +806,7 @@ export class AccountdeskWidget extends HTMLElement {
         <div class="acd-dropzone" id="acd-dropzone" role="button" tabindex="0">
           <div class="acd-dropzone-text">${s.dragDrop} ${s.dragDropOr}
             <span class="acd-browse-link">${s.browse}</span></div>
-          <input class="acd-file-input" id="acd-file-input" type="file" multiple
-            accept="${cfg.allowedFileTypes.join(',')}">
+          <input class="acd-file-input" id="acd-file-input" type="file" multiple>
         </div>`
         : ''
       const screenshotBtn = showScreenshot
@@ -749,6 +820,7 @@ export class AccountdeskWidget extends HTMLElement {
         ${dropzone}
         ${screenshotBtn}
         ${err('screenshot')}
+        ${err('attachments')}
         ${st.files.length ? `<div class="acd-file-list">${fileList}</div>` : ''}
       </div>`
     }
@@ -829,6 +901,7 @@ export class AccountdeskWidget extends HTMLElement {
     const dropzone = w.querySelector<HTMLElement>('#acd-dropzone')
     const fileInput = w.querySelector<HTMLInputElement>('#acd-file-input')
     if (dropzone && fileInput) {
+      fileInput.accept = this.config.allowedFileTypes.join(',')
       dropzone.addEventListener('click', () => fileInput.click())
       dropzone.addEventListener('keydown', (e: KeyboardEvent) => {
         if (e.key === 'Enter' || e.key === ' ') {
@@ -865,6 +938,7 @@ export class AccountdeskWidget extends HTMLElement {
     w.querySelectorAll<HTMLButtonElement>('[data-remove]').forEach((btn) => {
       btn.addEventListener('click', () => {
         this.state.files = this.state.files.filter((f) => f.id !== btn.dataset.remove)
+        this.setAttachmentsError('')
         this.render()
       })
     })
@@ -905,6 +979,18 @@ export class AccountdeskWidget extends HTMLElement {
     this.focusAfterRender = view !== this.state.view
     this.state = { ...this.state, view, errors: {} }
     this.render()
+  }
+
+  private errorText(resp: Response, data: ApiResponse): string {
+    if (
+      resp.status === 429 &&
+      (data.code === 'rate_limited_ip' || data.code === 'rate_limited_form')
+    ) {
+      const seconds = data.retry_after ?? retryAfterSeconds(resp)
+      const minutes = Math.max(1, Math.ceil(seconds / 60))
+      return this.strings.errorTooMany.replace('{minutes}', String(minutes))
+    }
+    return data.error || `HTTP ${resp.status}`
   }
 
   private resetAndClose() {
@@ -953,6 +1039,8 @@ export class AccountdeskWidget extends HTMLElement {
   private async fetchSuggestions(query: string) {
     const reqId = ++this.state.suggestRequestId
     let results: SuggestResult[] = []
+    // Unzulässige api-url: nichts senden (Warnung kam schon aus readConfig).
+    if (!this.config.apiUrl) return
     try {
       const res = await fetch(`${this.config.apiUrl}/v1/widget/suggest`, {
         method: 'POST',
@@ -963,10 +1051,7 @@ export class AccountdeskWidget extends HTMLElement {
         body: JSON.stringify({ query, lang: this.config.language }),
       })
       if (res.ok) {
-        const data = (await res.json()) as SuggestResponse
-        if (Array.isArray(data?.suggest_aa)) {
-          results = data.suggest_aa
-        }
+        results = parseSuggestResults(await res.json())
       }
     } catch {
       // Service down — silently keep empty
@@ -1022,8 +1107,16 @@ export class AccountdeskWidget extends HTMLElement {
     }
   }
 
+  private setAttachmentsError(message: string) {
+    const errors = { ...this.state.errors }
+    if (message) errors.attachments = message
+    else delete errors.attachments
+    this.state.errors = errors
+  }
+
   private async handleFiles(files: File[], opts?: { imagesOnly?: boolean }) {
     const cfg = this.config
+    let tooLarge = false
     for (const file of files) {
       if (this.state.files.length >= cfg.maxFiles) break
       if (file.size > cfg.maxFileSize * 1024 * 1024) continue
@@ -1035,12 +1128,18 @@ export class AccountdeskWidget extends HTMLElement {
         const ext = '.' + (file.name.split('.').pop()?.toLowerCase() ?? '')
         if (!cfg.allowedFileTypes.includes(ext)) continue
       }
+      const total = this.state.files.reduce((sum, f) => sum + f.size, file.size)
+      if (total > MAX_TOTAL_SIZE_MB * 1024 * 1024) {
+        tooLarge = true
+        continue
+      }
       try {
         this.state.files = [...this.state.files, await readFile(file)]
       } catch {
         /* skip */
       }
     }
+    this.setAttachmentsError(tooLarge ? this.strings.errorTotalSize : '')
     this.render()
   }
 
@@ -1104,7 +1203,7 @@ export class AccountdeskWidget extends HTMLElement {
 
       const before = this.state.files.length
       await this.handleFiles([file], { imagesOnly: true })
-      if (this.state.files.length === before) {
+      if (this.state.files.length === before && !this.state.errors.attachments) {
         // Von maxFiles/maxFileSize verworfen — sichtbares Feedback statt Stille.
         const msg =
           before >= this.config.maxFiles ? this.strings.errorMaxFiles : this.strings.errorFileSize
@@ -1144,6 +1243,14 @@ export class AccountdeskWidget extends HTMLElement {
       return
     }
 
+    // Unzulässige api-url: nichts senden, sondern einen verständlichen Hinweis zeigen.
+    if (!this.config.apiUrl) {
+      this.state = { ...st, view: 'error', errors: {}, errorMessage: s.errorConfig }
+      this.focusAfterRender = true
+      this.render()
+      return
+    }
+
     this.state = { ...st, view: 'loading', errors: {} }
     this.focusAfterRender = true
     this.render()
@@ -1163,7 +1270,7 @@ export class AccountdeskWidget extends HTMLElement {
     }
 
     try {
-      const url = `${this.config.apiUrl.replace(/\/$/, '')}/v1/widget/ticket`
+      const url = `${this.config.apiUrl}/v1/widget/ticket`
       const body = JSON.stringify(payload)
       if (this.submitKey?.body !== body) {
         this.submitKey = { body, key: createIdempotencyKey() }
@@ -1177,11 +1284,12 @@ export class AccountdeskWidget extends HTMLElement {
         },
         body,
       })
+      // Kein JSON (z. B. Fehlerseite eines Proxys): Meldung „HTTP <Status>“ statt Parser-Fehler
+      const data = parseApiResponse(parseJson(await resp.text()))
       // Endgültige Antwort: Schlüssel verwerfen. Bei 409/429/5xx bleibt er für „Erneut versuchen“.
       if (!isRetryableStatus(resp.status)) {
         this.submitKey = null
       }
-      const data: ApiResponse = await resp.json()
 
       if (resp.ok && data.success) {
         this.state = { ...this.state, view: 'success', ticketId: data.ticket_id ?? null }
@@ -1189,7 +1297,7 @@ export class AccountdeskWidget extends HTMLElement {
         this.state = {
           ...this.state,
           view: 'error',
-          errorMessage: data.error || `HTTP ${resp.status}`,
+          errorMessage: this.errorText(resp, data),
         }
       }
     } catch (err) {

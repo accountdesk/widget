@@ -1,5 +1,6 @@
 export interface WidgetConfig {
   token: string
+  /** Geprüfte API-Adresse (siehe checkApiUrl); leer, wenn `api-url` nicht zulässig ist. */
   apiUrl: string
   language: string
   primaryColor: string
@@ -48,12 +49,7 @@ export interface SuggestResult {
   repo_name: string
   path: string
   snippet: string
-  score: number
   url: string
-}
-
-export interface SuggestResponse {
-  suggest_aa: SuggestResult[]
 }
 
 export interface WidgetFile {
@@ -82,6 +78,10 @@ export interface ApiResponse {
   success: boolean
   ticket_id?: number
   error?: string
+  /** Maschinenlesbarer Grund, z. B. rate_limited_ip. */
+  code?: string
+  /** Sekunden bis zum nächsten Versuch (429). */
+  retry_after?: number
 }
 
 export interface I18nStrings {
@@ -120,4 +120,6 @@ export interface I18nStrings {
   screenshotCapture: string
   screenshotFileName: string
   errorScreenshot: string
+  errorConfig: string
+  errorTooMany: string
 }
